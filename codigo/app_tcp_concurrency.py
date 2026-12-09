@@ -32,14 +32,72 @@ class MultithreadedTCPApp:
         self.port = port
         self.num_iter = num_iter
         self.process_delay = process_delay
-
     def client_handler_thread(self, conn, addr):
-        # TODO paso 2.3
-        pass
+        print(f"[TCP] Hilo de atencion para {addr} arrancado")
+        conn.setblocking(True)
+        atendidas = 0
 
+        try:
+            with conn, conn.makefile("r", encoding="utf-8") as lector:
+                for linea in lector:
+                    linea = linea.strip()
+                    if not linea:
+                        continue
+
+                    try:
+                        trama = json.loads(linea)
+                        if not isinstance(trama, dict):
+                            raise ValueError("no es un objeto JSON")
+                    except ValueError:
+                        print(f"[TCP] {addr} linea no valida: {linea!r} -> NACK")
+                        send_json(conn, {"status": "NACK", "reason": "INVALID_JSON"})
+                        continue
+
+                    if self.process_delay > 0:
+                        time.sleep(self.process_delay)
+
+                    server_status = evaluate_status(trama)
+                    ack = {
+                        "status": "ACK",
+                        "robot_id": trama.get("robot_id"),
+                        "seq": trama.get("seq"),
+                        "server_status": server_status,
+                    }
+                    send_json(conn, ack)
+                    atendidas += 1
+                    print(f"[TCP] {addr} seq={ack['seq']} -> {server_status}")
+
+                    if self.num_iter != 0 and atendidas >= self.num_iter:
+                        print(f"[TCP] {addr} alcanzado num_iter={self.num_iter}")
+                        break
+
+        except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError) as e:
+            print(f"[TCP] {addr} conexion cortada: {e}")
+
+        print(f"[TCP] Cliente {addr} desconectado ({atendidas} tramas atendidas)")
+
+    # Hilo principal 
     def run_application(self):
-        # TODO paso 2.2
-        pass
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as servidor:
+            servidor.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            servidor.bind((HOST, self.port))
+            servidor.listen()
+            servidor.settimeout(1.0)
+            print(f"[TCP] Servidor escuchando en {HOST}:{self.port}")
+
+            try:
+                while True:
+                    try:
+                        conn, addr = servidor.accept()
+                    except socket.timeout:
+                        continue
+
+                    print(f"[TCP] Cliente conectado: {addr}")
+                    hilo = threading.Thread(target=self.client_handler_thread,
+                                            args=(conn, addr), daemon=True)
+                    hilo.start()
+            except KeyboardInterrupt:
+                print("[TCP] Servidor detenido con Ctrl+C")
 
 
 def main():
