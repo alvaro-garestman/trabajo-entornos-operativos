@@ -1,5 +1,6 @@
 import argparse
 import json
+import random
 import socket
 import threading
 import time
@@ -100,6 +101,50 @@ class MultithreadedTCPApp:
                 print("[TCP] Servidor detenido con Ctrl+C")
 
 
+def cliente_prueba(port, id_cliente, n_tramas, resultados):
+    """Un cliente interno: envía n_tramas y cuenta los ACK recibidos."""
+    acks = 0
+    with socket.create_connection((HOST, port)) as s, s.makefile("r", encoding="utf-8") as lector:
+        for seq in range(1, n_tramas + 1):
+            trama = {
+                "robot_id": f"TEST_{id_cliente}",
+                "seq": seq,
+                "battery": round(random.uniform(10, 100), 2),
+                "temp_motor": round(random.uniform(30, 45), 2),
+                "status": "MOVING",
+            }
+            send_json(s, trama)
+            respuesta = json.loads(lector.readline())
+            if respuesta.get("status") == "ACK":
+                acks += 1
+    resultados[id_cliente] = acks
+
+
+def self_test(app, clients, n_tramas):
+    """Lanza el servidor y 'clients' clientes a la vez; mide el tiempo total."""
+    hilo_servidor = threading.Thread(target=app.run_application, daemon=True)
+    hilo_servidor.start()
+    time.sleep(0.5)                      # margen para que el servidor haga listen()
+
+    resultados = [0] * clients
+    hilos = [threading.Thread(target=cliente_prueba,
+                              args=(app.port, i, n_tramas, resultados))
+             for i in range(clients)]
+
+    inicio = time.time()
+    for h in hilos:
+        h.start()
+    for h in hilos:
+        h.join()
+    total = time.time() - inicio
+
+    print(f"\n[SELF-TEST] {clients} clientes x {n_tramas} tramas, "
+          f"process_delay={app.process_delay} s")
+    print(f"[SELF-TEST] ACK recibidos por cliente: {resultados}")
+    print(f"[SELF-TEST] Tiempo total: {total:.2f} s")
+    print(f"[SELF-TEST] Si fuera secuencial: ~{clients * n_tramas * app.process_delay:.2f} s")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Servidor TCP concurrente de control (EOII)")
     parser.add_argument("--port", type=int, default=5000, help="Puerto TCP de escucha")
@@ -115,7 +160,11 @@ def main():
 
     app = MultithreadedTCPApp(port=args.port, num_iter=args.num_iter,
                               process_delay=args.process_delay)
-    app.run_application()
+    if args.self_test:
+        n_tramas = args.num_iter if args.num_iter > 0 else 10
+        self_test(app, args.clients, n_tramas)
+    else:
+        app.run_application()
 
 
 if __name__ == "__main__":
