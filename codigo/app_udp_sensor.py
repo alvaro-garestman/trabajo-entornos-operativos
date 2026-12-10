@@ -9,6 +9,7 @@ HOST = "127.0.0.1"
 
 VELOCIDAD = 0.25
 LARGO_NAVE = 20.0
+ANCHO_NAVE = 10.O
 
 CONSUMO_MOVING = 0.5
 CONSUMO_IDLE = 0.05
@@ -55,9 +56,11 @@ class AGVSimulator:
             if self.pos_x >= LARGO_NAVE:
                 self.pos_x = LARGO_NAVE
                 self.direccion = -1
+                self.pos_y = (self.pos_y + 1.0) % ANCHO_NAVE
             elif self.pos_x <= 0:
                 self.pos_x = 0.0
                 self.direccion = 1
+                self.pos_y = (self.pos_y + 1.0) % ANCHO_NAVE
     
     def actualizar_estado(self):
         
