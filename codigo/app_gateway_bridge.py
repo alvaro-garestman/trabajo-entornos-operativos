@@ -2,11 +2,26 @@ import argparse
 import json
 import socket
 import time
+import warnings
+
+import paho.mqtt.client as mqtt
 
 HOST = "127.0.0.1"
 
 TIMEOUT_TCP = 2.0          # segundos máximos esperando el ACK del servidor
 REINTENTO_TCP = 5.0        # segundos entre intentos de reconexión al servidor TCP
+REINTENTO_MQTT = 5.0       # segundos entre intentos de conexión al bróker MQTT
+TOPIC_TELEMETRIA = "planta1/celda1/robots/telemetria"
+
+
+def crear_cliente_mqtt(client_id):
+    """Cliente de paho compatible con paho-mqtt 1.x y 2.x."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            return mqtt.Client(mqtt.CallbackAPIVersion.VERSION1, client_id=client_id)
+    except AttributeError:
+        return mqtt.Client(client_id=client_id)
 
 
 class DataGatewayBridge:
@@ -22,6 +37,11 @@ class DataGatewayBridge:
         self.tcp_sock = None
         self.tcp_lector = None
         self.proximo_intento_tcp = 0.0
+
+        # Conexión persistente con el bróker MQTT (paso 4)
+        self.mqtt = None
+        self.proximo_intento_mqtt = 0.0
+        self.mqtt_caido = False     # para avisar una sola vez mientras el bróker no está
 
     # ------------------------------------------------------------------
     # Paso 3: servidor TCP de control
@@ -80,10 +100,45 @@ class DataGatewayBridge:
         return respuesta.get("server_status", "SIN_EVALUAR")
 
     # ------------------------------------------------------------------
-    # Paso 4: MQTT (pendiente)
+    # Paso 4: difusión por MQTT
     # ------------------------------------------------------------------
+    def conectar_mqtt(self):
+        """Conecta con el bróker. paho atiende la red en su propio hilo (loop_start)."""
+        self.proximo_intento_mqtt = time.time() + REINTENTO_MQTT
+        try:
+            cliente = crear_cliente_mqtt(f"bridge-{self.udp_port}")
+            if hasattr(cliente, "reconnect_delay_set"):   # no existe en paho 1.3
+                cliente.reconnect_delay_set(min_delay=1, max_delay=5)
+            cliente.connect(HOST, self.mqtt_port)
+            cliente.loop_start()
+            self.mqtt = cliente
+            print(f"[BRIDGE] Conectado al bróker MQTT {HOST}:{self.mqtt_port}")
+            return True
+        except OSError as e:
+            print(f"[BRIDGE] Bróker MQTT no disponible ({e}); reintento en {REINTENTO_MQTT:.0f} s")
+            self.mqtt = None
+            return False
+
+    def cerrar_mqtt(self):
+        if self.mqtt is not None:
+            self.mqtt.disconnect()
+            self.mqtt.loop_stop()
+            self.mqtt = None
+
     def publicar_mqtt(self, trama):
-        pass
+        """Publica la trama, ya con server_status, en planta1/celda1/robots/telemetria."""
+        if self.mqtt is None:
+            if time.time() < self.proximo_intento_mqtt or not self.conectar_mqtt():
+                return
+        info = self.mqtt.publish(TOPIC_TELEMETRIA, json.dumps(trama))
+        if info.rc != mqtt.MQTT_ERR_SUCCESS:
+            # paho reintenta la conexión solo; mientras tanto se avisa una vez y se sigue
+            if not self.mqtt_caido:
+                print(f"[BRIDGE] Bróker MQTT caído, no se publica (rc={info.rc})")
+                self.mqtt_caido = True
+        elif self.mqtt_caido:
+            print("[BRIDGE] Bróker MQTT recuperado, se vuelve a publicar")
+            self.mqtt_caido = False
 
     # ------------------------------------------------------------------
     # Paso 5: OPC UA (pendiente)
@@ -96,6 +151,7 @@ class DataGatewayBridge:
     # ------------------------------------------------------------------
     def start_bridge(self):
         self.conectar_tcp()
+        self.conectar_mqtt()
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_sock:
             udp_sock.bind((HOST, self.udp_port))
@@ -131,6 +187,7 @@ class DataGatewayBridge:
                 print("[BRIDGE] Detenido con Ctrl+C")
             finally:
                 self.cerrar_tcp()
+                self.cerrar_mqtt()
                 print(f"[BRIDGE] Terminado: {procesadas} tramas procesadas")
 
 
