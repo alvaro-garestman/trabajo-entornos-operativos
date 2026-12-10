@@ -2,9 +2,12 @@ import argparse
 import json
 import socket
 import time
+import logging
 import warnings
 
 import paho.mqtt.client as mqtt
+from asyncua import ua
+from asyncua.sync import Client as OpcuaClient
 
 HOST = "127.0.0.1"
 
@@ -12,6 +15,16 @@ TIMEOUT_TCP = 2.0          # segundos máximos esperando el ACK del servidor
 REINTENTO_TCP = 5.0        # segundos entre intentos de reconexión al servidor TCP
 REINTENTO_MQTT = 5.0       # segundos entre intentos de conexión al bróker MQTT
 TOPIC_TELEMETRIA = "planta1/celda1/robots/telemetria"
+REINTENTO_OPCUA = 5.0      # segundos entre intentos de conexión al servidor OPC UA
+NAMESPACE_URI = "urn:freeopcua:python:server"
+
+# Campo de la trama -> variable de Robot1 en el servidor OPC UA (figura 7)
+TRAMA_A_OPCUA = {
+    "pos_x": "R1Pos_x",
+    "pos_y": "R1Pos_y",
+    "battery": "Bateria",
+    "temp_motor": "TempMotor",
+}
 
 
 def crear_cliente_mqtt(client_id):
@@ -42,6 +55,11 @@ class DataGatewayBridge:
         self.mqtt = None
         self.proximo_intento_mqtt = 0.0
         self.mqtt_caido = False     # para avisar una sola vez mientras el bróker no está
+
+        # Conexión persistente con el servidor OPC UA (paso 5)
+        self.opcua = None
+        self.nodos_opcua = {}
+        self.proximo_intento_opcua = 0.0
 
     # ------------------------------------------------------------------
     # Paso 3: servidor TCP de control
@@ -141,17 +159,61 @@ class DataGatewayBridge:
             self.mqtt_caido = False
 
     # ------------------------------------------------------------------
-    # Paso 5: OPC UA (pendiente)
+    # Paso 5: modelo de información OPC UA
     # ------------------------------------------------------------------
+    def conectar_opcua(self):
+        """Abre la sesión OPC UA y localiza las variables de Robot1."""
+        self.proximo_intento_opcua = time.time() + REINTENTO_OPCUA
+        url = f"opc.tcp://{HOST}:{self.opcua_port}/freeopcua/server/"
+        cliente = OpcuaClient(url, timeout=2)
+        try:
+            cliente.connect()
+            idx = cliente.get_namespace_index(NAMESPACE_URI)
+            objects = cliente.nodes.objects
+            nombres = list(TRAMA_A_OPCUA.values()) + ["Estado"]
+            self.nodos_opcua = {n: objects.get_child([f"{idx}:Robot1", f"{idx}:{n}"]) for n in nombres}
+            self.opcua = cliente
+            print(f"[BRIDGE] Conectado al servidor OPC UA {url}")
+            return True
+        except Exception as e:
+            print(f"[BRIDGE] Servidor OPC UA no disponible ({e}); reintento en {REINTENTO_OPCUA:.0f} s")
+            self.cerrar_opcua(cliente)
+            return False
+
+    def cerrar_opcua(self, cliente=None):
+        cliente = cliente or self.opcua
+        if cliente is not None:
+            try:
+                cliente.disconnect()        # también para el hilo interno de asyncua.sync
+            except Exception:
+                pass
+        self.opcua = None
+        self.nodos_opcua = {}
+
     def escribir_opcua(self, trama):
-        pass
+        """Escribe posición, batería, temperatura y estado en las variables de Robot1."""
+        if self.opcua is None:
+            if time.time() < self.proximo_intento_opcua or not self.conectar_opcua():
+                return
+        try:
+            for campo, variable in TRAMA_A_OPCUA.items():
+                if campo in trama:
+                    valor = ua.Variant(float(trama[campo]), ua.VariantType.Double)
+                    self.nodos_opcua[variable].write_value(valor)
+            estado = ua.Variant(str(trama["server_status"]), ua.VariantType.String)
+            self.nodos_opcua["Estado"].write_value(estado)
+        except Exception as e:                  # el servidor se ha caído a mitad
+            print(f"[BRIDGE] Error escribiendo en OPC UA ({e})")
+            self.cerrar_opcua()
 
     # ------------------------------------------------------------------
     # Bucle principal
     # ------------------------------------------------------------------
     def start_bridge(self):
+        logging.getLogger("asyncua").setLevel(logging.ERROR)
         self.conectar_tcp()
         self.conectar_mqtt()
+        self.conectar_opcua()
 
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_sock:
             udp_sock.bind((HOST, self.udp_port))
@@ -188,6 +250,7 @@ class DataGatewayBridge:
             finally:
                 self.cerrar_tcp()
                 self.cerrar_mqtt()
+                self.cerrar_opcua()
                 print(f"[BRIDGE] Terminado: {procesadas} tramas procesadas")
 
 
